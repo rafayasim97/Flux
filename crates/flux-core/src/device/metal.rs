@@ -13,8 +13,8 @@ pub struct MetalDevice {
 #[cfg(target_os = "macos")]
 impl MetalDevice {
     pub fn try_new() -> Result<Option<Self>> {
-        let dev = metal::Device::system_default()
-            .or_else(|| metal::Device::all().into_iter().next());
+        let dev =
+            metal::Device::system_default().or_else(|| metal::Device::all().into_iter().next());
         let Some(d) = dev else {
             return Ok(None);
         };

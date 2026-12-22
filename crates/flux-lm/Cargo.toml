@@ -1,0 +1,10 @@
+[package]
+name = "flux-lm"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+flux-core = { path = "../flux-core" }
+rand = "0.8"
+rand_distr = "0.4"
