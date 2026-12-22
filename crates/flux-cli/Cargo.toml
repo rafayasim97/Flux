@@ -2,7 +2,14 @@
 name = "flux-cli"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
+
+[[bin]]
+name = "flux"
+path = "src/main.rs"
 
 [dependencies]
 flux-core = { path = "../flux-core" }
+flux-lm = { path = "../flux-lm" }
 clap = { version = "4", features = ["derive"] }
+rand = "0.8"
