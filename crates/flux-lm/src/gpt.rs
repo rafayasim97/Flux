@@ -1,7 +1,8 @@
+use crate::infer::{Layer, Linear, Model, Norm, Sampling};
 use crate::Vocab;
 use flux_core::autograd::tape::{NodeId, Tape};
 use flux_core::io::safetensors;
-use flux_core::ops::loss::softmax;
+use flux_core::ops::matmul::transpose;
 use flux_core::ops::nn;
 use flux_core::{device, FluxError, Result, Shape, Tensor};
 use rand::Rng;
@@ -101,7 +102,7 @@ impl Gpt {
         ids: &[usize],
         seq: usize,
     ) -> Result<NodeId> {
-        if seq == 0 || seq > self.config.context || ids.len() % seq != 0 {
+        if seq == 0 || seq > self.config.context || !ids.len().is_multiple_of(seq) {
             return Err(FluxError::Shape(format!(
                 "{} characters do not split into sequences of {seq} (context is {})",
                 ids.len(),
@@ -158,34 +159,75 @@ impl Gpt {
     }
 
     /// Continues `prompt`, calling `on_char` as each new character arrives.
-    ///
-    /// A low temperature plays it safe; a high one takes more risks. Zero
-    /// always picks the most likely character.
     pub fn generate(
         &self,
         prompt: &str,
         length: usize,
-        temperature: f32,
+        sampling: Sampling,
         rng: &mut impl Rng,
         mut on_char: impl FnMut(&str),
     ) -> Result<String> {
-        let mut ids = self.vocab.encode(prompt)?;
-        if ids.is_empty() {
-            return Err(FluxError::Io("the prompt is empty".into()));
+        let ids = self.vocab.encode(prompt)?;
+        let new = self
+            .to_inference()?
+            .generate(&ids, length, sampling, rng, |id| {
+                on_char(&self.vocab.decode(&[id]));
+            })?;
+        Ok(self.vocab.decode(&new))
+    }
+
+    /// A copy of the model that writes quickly, using a cache.
+    pub fn to_inference(&self) -> Result<Model> {
+        let values = self
+            .params
+            .iter()
+            .map(|p| p.to_vec_f32())
+            .collect::<Result<Vec<_>>>()?;
+        let mut values = values.into_iter();
+        let mut next = || values.next().expect("one list per weight");
+        let (w, vocab) = (self.config.width, self.vocab.len());
+        let linear = |weight: Vec<f32>, outputs: usize| Linear {
+            weight,
+            bias: None,
+            outputs,
+        };
+        let tokens = next();
+        let positions = next();
+        let layers = (0..self.config.layers)
+            .map(|_| Layer {
+                norm1: Norm {
+                    gain: next(),
+                    bias: next(),
+                },
+                query: linear(next(), w),
+                key: linear(next(), w),
+                value: linear(next(), w),
+                out: linear(next(), w),
+                norm2: Norm {
+                    gain: next(),
+                    bias: next(),
+                },
+                up: linear(next(), 4 * w),
+                down: linear(next(), w),
+            })
+            .collect();
+        let norm = Norm {
+            gain: next(),
+            bias: next(),
+        };
+        let head = next();
+        Model {
+            width: w,
+            heads: self.config.heads,
+            context: self.config.context,
+            vocab,
+            tokens,
+            positions,
+            layers,
+            norm,
+            unembed: Some(transpose(&head, w, vocab)),
         }
-        let start = ids.len();
-        for _ in 0..length {
-            let seen = &ids[ids.len().saturating_sub(self.config.context)..];
-            let mut tape = Tape::new();
-            let nodes: Vec<NodeId> = self.params.iter().map(|p| tape.constant(p)).collect();
-            let logits = self.forward(&mut tape, &nodes, seen, seen.len())?;
-            let logits = tape.values(logits)?;
-            let last = &logits[logits.len() - self.vocab.len()..];
-            let id = pick(last, temperature, rng);
-            on_char(&self.vocab.decode(&[id]));
-            ids.push(id);
-        }
-        Ok(self.vocab.decode(&ids[start..]))
+        .checked()
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
@@ -260,30 +302,11 @@ fn check(c: &Config, vocab: &Vocab) -> Result<()> {
             "every size must be at least 1, and the text cannot be empty".into(),
         ));
     }
-    if c.width % c.heads != 0 {
+    if !c.width.is_multiple_of(c.heads) {
         return Err(FluxError::Shape(format!(
             "width {} does not divide evenly into {} heads",
             c.width, c.heads
         )));
     }
     Ok(())
-}
-
-fn pick(scores: &[f32], temperature: f32, rng: &mut impl Rng) -> usize {
-    let best = (0..scores.len())
-        .max_by(|&a, &b| scores[a].total_cmp(&scores[b]))
-        .expect("the vocabulary is never empty");
-    if temperature <= 0.0 {
-        return best;
-    }
-    let mut probs: Vec<f32> = scores.iter().map(|s| s / temperature).collect();
-    softmax(&mut probs);
-    let mut dice: f32 = rng.gen();
-    for (i, p) in probs.iter().enumerate() {
-        dice -= p;
-        if dice < 0.0 {
-            return i;
-        }
-    }
-    best
 }

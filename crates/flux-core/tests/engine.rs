@@ -1,5 +1,5 @@
 use flux_core::io::safetensors;
-use flux_core::ops::matmul::multiply;
+use flux_core::ops::matmul::{dot, mat_times_vec, multiply, vec_times};
 use flux_core::optim::adamw::{clip_grad_norm, AdamW};
 use flux_core::{device, Shape, Tensor};
 use std::collections::BTreeMap;
@@ -71,5 +71,40 @@ fn safetensors_round_trip_and_bad_files() {
         std::fs::write(&path, bad).unwrap();
         assert!(safetensors::load_file(&path).is_err());
     }
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn vector_shortcuts_match_multiply() {
+    for (k, n) in [(1, 1), (7, 3), (33, 300), (770, 1030)] {
+        let x: Vec<f32> = (0..k).map(|i| (i % 5) as f32 - 2.0).collect();
+        let m: Vec<f32> = (0..k * n).map(|i| (i % 11) as f32 - 5.0).collect();
+        assert_eq!(vec_times(&x, &m, n), multiply(&x, &m, 1, k, n), "{k}x{n}");
+        let rows: Vec<f32> = (0..n * k).map(|i| (i % 9) as f32 - 4.0).collect();
+        let expected: Vec<f32> = rows
+            .chunks(k)
+            .map(|r| r.iter().zip(&x).map(|(a, b)| a * b).sum())
+            .collect();
+        assert_eq!(mat_times_vec(&rows, &x), expected, "{n}x{k}");
+    }
+    assert_eq!(dot(&[1.0; 13], &[2.0; 13]), 26.0);
+}
+
+#[test]
+fn safetensors_half_precision_and_filtering() {
+    // A hand-made file with one F16 and one BF16 tensor, both holding [1.5, -2].
+    let header = r#"{"a":{"dtype":"F16","shape":[2],"data_offsets":[0,4]},"b":{"dtype":"BF16","shape":[2],"data_offsets":[4,8]}}"#;
+    let mut file = (header.len() as u64).to_le_bytes().to_vec();
+    file.extend(header.as_bytes());
+    file.extend([0x00, 0x3e, 0x00, 0xc0]);
+    file.extend([0xc0, 0x3f, 0x00, 0xc0]);
+    let path = std::env::temp_dir().join(format!("flux-half-{}.safetensors", std::process::id()));
+    std::fs::write(&path, &file).unwrap();
+    let all = safetensors::load_file(&path).unwrap();
+    assert_eq!(all.tensors["a"].1, [1.5, -2.0]);
+    assert_eq!(all.tensors["b"].1, [1.5, -2.0]);
+    let some = safetensors::load_file_where(&path, |n| n == "b").unwrap();
+    assert_eq!(some.tensors.keys().collect::<Vec<_>>(), ["b"]);
+    assert!(safetensors::read_metadata(&path).unwrap().is_empty());
     std::fs::remove_file(&path).unwrap();
 }

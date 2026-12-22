@@ -252,6 +252,8 @@ dependencies = [
  "flux-core",
  "rand",
  "rand_distr",
+ "rayon",
+ "serde_json",
 ]
 
 [[package]]

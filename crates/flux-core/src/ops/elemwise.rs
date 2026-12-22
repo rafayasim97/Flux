@@ -52,16 +52,16 @@ pub fn relu(tape: &mut Tape, a: NodeId) -> Result<NodeId> {
 // sqrt(2 / pi)
 const GELU_K: f32 = 0.797_884_6;
 
-/// A smooth version of relu, using the tanh approximation.
+/// GELU of one number, using the tanh approximation (as GPT-2 does).
+pub fn gelu_value(x: f32) -> f32 {
+    0.5 * x * (1.0 + (GELU_K * (x + 0.044715 * x * x * x)).tanh())
+}
+
+/// A smooth version of relu.
 pub fn gelu(tape: &mut Tape, a: NodeId) -> Result<NodeId> {
-    unary(
-        tape,
-        a,
-        |x| 0.5 * x * (1.0 + (GELU_K * (x + 0.044715 * x * x * x)).tanh()),
-        |x| {
-            let t = (GELU_K * (x + 0.044715 * x * x * x)).tanh();
-            let inner = GELU_K * (1.0 + 3.0 * 0.044715 * x * x);
-            0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * inner
-        },
-    )
+    unary(tape, a, gelu_value, |x| {
+        let t = (GELU_K * (x + 0.044715 * x * x * x)).tanh();
+        let inner = GELU_K * (1.0 + 3.0 * 0.044715 * x * x);
+        0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * inner
+    })
 }

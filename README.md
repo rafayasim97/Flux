@@ -1,6 +1,6 @@
 # Flux
 
-A small machine learning engine written from scratch in Rust, with a GPT on top that learns to write. It aims to be short enough to read, so you can see how tensors, automatic differentiation, transformers and training fit together.
+A small machine learning engine written from scratch in Rust. It trains its own small GPT, and runs OpenAI's GPT-2. It aims to be short enough to read, so you can see how tensors, automatic differentiation, transformers and training fit together.
 
 **Status: early and experimental.** It trains small models on the CPU. The API will change, and it is not ready for production use.
 
@@ -29,6 +29,23 @@ And o' they told prospers blood rath,
 It has learned the shape of a play, some real words and plenty of invented ones. It has no idea what any of it means. A bigger model and longer training (`--width`, `--layers`, `--context`, `--steps`) do better, but take longer.
 
 `cargo run --release -- bench` measures the speed on your computer.
+
+## Run GPT-2
+
+Download GPT-2 small (about 550 MB) from Hugging Face into a folder called `gpt2`. These commands work on Windows, macOS and Linux:
+
+```sh
+mkdir gpt2
+curl -L -o gpt2/model.safetensors https://huggingface.co/openai-community/gpt2/resolve/main/model.safetensors
+curl -L -o gpt2/vocab.json https://huggingface.co/openai-community/gpt2/resolve/main/vocab.json
+curl -L -o gpt2/merges.txt https://huggingface.co/openai-community/gpt2/resolve/main/merges.txt
+curl -L -o gpt2/config.json https://huggingface.co/openai-community/gpt2/resolve/main/config.json
+cargo run --release -- generate gpt2 --prompt "The meaning of life is" --length 60
+```
+
+Add `--temperature 0` to always pick the most likely next word. The bigger sizes (`gpt2-medium`, `gpt2-large`, `gpt2-xl`) use the same files and commands. They need more memory and write more slowly.
+
+Flux runs GPT-2 on the CPU. On a 2-core cloud machine a GPT-2 small sized model wrote 36 tokens a second (a token is about three quarters of a word). GPT-2 is OpenAI's, released under a modified MIT licence.
 
 ## Use the engine directly
 
@@ -65,21 +82,24 @@ fn main() -> Result<()> {
 | Operations | `matmul`, `add`, `mul`, `relu`, `gelu`, `embedding`, `layer_norm`, `causal_attention`, `mse`, `cross_entropy` |
 | Optimiser | AdamW with decoupled weight decay, gradient clipping |
 | Speed | Multi-threaded, with AVX2 where the CPU has it |
-| safetensors | Load and save, `F32` only |
+| Writing | Keeps a cache, so each new token only does its own work |
+| Tokenizers | One character at a time, or GPT-2's word pieces (byte-level BPE) |
+| Pretrained models | GPT-2, any size, for writing |
+| safetensors | Load `F32`, `F16` and `BF16`; save `F32` |
 | GPU | None yet. Apple Metal can hold data but not compute |
 
-Every operation is checked against a numerical estimate of its gradient, and so is the whole GPT.
+Every operation is checked against a numerical estimate of its gradient, and so is the whole GPT. The GPT-2 code is checked against a separate numpy version of GPT-2 (`crates/flux-lm/tests/data`), and the tokenizer gave the same 340,174 tokens as the `gpt-tokenizer` package on all of Tiny Shakespeare plus tricky Unicode.
 
 ## Known limitations
 
-- `f16` and `bf16` types are defined, but no operation supports them.
-- The GPT reads one character at a time, and rereads its whole context for each new one it writes.
-- `flux generate` only loads models made by `flux train`.
+- Everything runs in `f32` on the CPU. Half-precision files are converted when loaded.
+- GPT-2 can write but not be trained further yet.
+- `<|endoftext|>` in a prompt is read as ordinary text, not as GPT-2's special token.
 
 ## Repository layout
 
 - `crates/flux-core`: the engine (tensors, autograd, operations, optimiser, devices)
-- `crates/flux-lm`: the GPT and its text handling
+- `crates/flux-lm`: the GPT, GPT-2, tokenizers and the writing cache
 - `crates/flux-cli`: the `flux` command (`train`, `generate`, `bench`)
 - `examples`: the smallest useful network
 - `flux_vs_cpp/flux_proto`: an earlier prototype of a small language that compiles training pipelines to Rust. It builds separately from the main workspace
@@ -88,9 +108,8 @@ Every operation is checked against a numerical estimate of its gradient, and so 
 ## Roadmap
 
 1. GPU compute
-2. A cache for faster writing
-3. A tokenizer that reads word pieces instead of characters
-4. Loading a published model, such as GPT-2 small
+2. Fine-tune GPT-2 on your own text
+3. Smaller, faster weights (8-bit)
 
 ## Contributing
 

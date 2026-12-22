@@ -1,6 +1,7 @@
 use flux_core::ops::matmul::multiply;
 use flux_core::Result;
-use flux_lm::{Config, Gpt, Vocab};
+use flux_lm::infer::Model;
+use flux_lm::{Config, Gpt, Sampling, Vocab};
 use rand::{rngs::StdRng, SeedableRng};
 use std::hint::black_box;
 use std::time::Instant;
@@ -56,5 +57,22 @@ pub fn run() -> Result<()> {
         gpt.num_params()
     );
     println!("  forward and backward {:.1} ms", secs * 1e3);
+    let model = gpt.to_inference()?;
+    println!(
+        "  writing {:.0} characters a second",
+        writing_speed(&model)?
+    );
+
+    // GPT-2 small's size, with made-up weights, so it needs no download.
+    let gpt2 = Model::for_benchmark(50257, 1024, 768, 12, 12)?;
+    println!("GPT-2 small sized model, {} weights", gpt2.num_params());
+    println!("  writing {:.1} tokens a second", writing_speed(&gpt2)?);
     Ok(())
+}
+
+fn writing_speed(model: &Model) -> Result<f64> {
+    let mut rng = StdRng::seed_from_u64(1);
+    let start = Instant::now();
+    model.generate(&[0], 64, Sampling::GREEDY, &mut rng, |_| {})?;
+    Ok(64.0 / start.elapsed().as_secs_f64())
 }

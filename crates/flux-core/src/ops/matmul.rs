@@ -103,3 +103,118 @@ fn rows_times_any<const FMA: bool>(out: &mut [f32], a: &[f32], b: &[f32], k: usi
         }
     }
 }
+
+/// A vector `[k]` times `[k, n]`. The columns are split between cores, which
+/// suits writing one token at a time.
+pub fn vec_times(x: &[f32], b: &[f32], n: usize) -> Vec<f32> {
+    let k = x.len();
+    assert_eq!(b.len(), k * n);
+    let mut out = vec![0f32; n];
+    if n == 0 {
+        return out;
+    }
+    let chunk = n
+        .div_ceil(rayon::current_num_threads())
+        .next_multiple_of(16)
+        .max(256);
+    out.par_chunks_mut(chunk)
+        .enumerate()
+        .for_each(|(c, out)| cols_times(out, x, b, n, c * chunk));
+    out
+}
+
+fn cols_times(out: &mut [f32], x: &[f32], b: &[f32], n: usize, from: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: the CPU features this version is compiled for were just checked.
+        return unsafe { cols_times_avx2(out, x, b, n, from) };
+    }
+    cols_times_any::<false>(out, x, b, n, from)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cols_times_avx2(out: &mut [f32], x: &[f32], b: &[f32], n: usize, from: usize) {
+    cols_times_any::<true>(out, x, b, n, from)
+}
+
+/// Fills `out`, which is columns `from..from + out.len()` of the answer.
+#[inline(always)]
+fn cols_times_any<const FMA: bool>(out: &mut [f32], x: &[f32], b: &[f32], n: usize, from: usize) {
+    let madd = |acc: f32, x: f32, y: f32| if FMA { x.mul_add(y, acc) } else { acc + x * y };
+    let w = out.len();
+    let k = x.len();
+    let mut i = 0;
+    while i + 4 <= k {
+        let b0 = &b[i * n + from..][..w];
+        let b1 = &b[(i + 1) * n + from..][..w];
+        let b2 = &b[(i + 2) * n + from..][..w];
+        let b3 = &b[(i + 3) * n + from..][..w];
+        for ((((o, b0), b1), b2), b3) in out.iter_mut().zip(b0).zip(b1).zip(b2).zip(b3) {
+            let mut acc = *o;
+            acc = madd(acc, x[i], *b0);
+            acc = madd(acc, x[i + 1], *b1);
+            acc = madd(acc, x[i + 2], *b2);
+            acc = madd(acc, x[i + 3], *b3);
+            *o = acc;
+        }
+        i += 4;
+    }
+    for i in i..k {
+        for (o, b) in out.iter_mut().zip(&b[i * n + from..][..w]) {
+            *o = madd(*o, x[i], *b);
+        }
+    }
+}
+
+/// `[rows, k]` times a vector `[k]`, giving one number per row.
+pub fn mat_times_vec(m: &[f32], x: &[f32]) -> Vec<f32> {
+    let k = x.len();
+    assert!(k > 0 && m.len().is_multiple_of(k));
+    let mut out = vec![0f32; m.len() / k];
+    out.par_chunks_mut(512)
+        .zip(m.par_chunks(512 * k))
+        .for_each(|(out, m)| {
+            for (o, row) in out.iter_mut().zip(m.chunks_exact(k)) {
+                *o = dot(row, x);
+            }
+        });
+    out
+}
+
+/// Sum of `a[i] * b[i]`.
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: the CPU features this version is compiled for were just checked.
+        return unsafe { dot_avx2(a, b) };
+    }
+    dot_any::<false>(a, b)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
+    dot_any::<true>(a, b)
+}
+
+/// Keeps eight running sums, so the CPU can work on them side by side.
+#[inline(always)]
+fn dot_any<const FMA: bool>(a: &[f32], b: &[f32]) -> f32 {
+    let madd = |acc: f32, x: f32, y: f32| if FMA { x.mul_add(y, acc) } else { acc + x * y };
+    let mut sums = [0f32; 8];
+    let (a8, b8) = (a.chunks_exact(8), b.chunks_exact(8));
+    let tail: f32 = a8
+        .remainder()
+        .iter()
+        .zip(b8.remainder())
+        .map(|(x, y)| x * y)
+        .sum();
+    for (a, b) in a8.zip(b8) {
+        for i in 0..8 {
+            sums[i] = madd(sums[i], a[i], b[i]);
+        }
+    }
+    sums.iter().sum::<f32>() + tail
+}

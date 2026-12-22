@@ -1,6 +1,6 @@
 use flux_core::autograd::tape::Tape;
 use flux_core::optim::adamw::AdamW;
-use flux_lm::{Config, Dataset, Gpt, Vocab};
+use flux_lm::{Config, Dataset, Gpt, Sampling, Vocab};
 use rand::{rngs::StdRng, SeedableRng};
 
 const TINY: Config = Config {
@@ -71,7 +71,8 @@ fn learns_a_pattern_then_survives_saving() {
     }
     let say = |g: &Gpt| {
         let mut rng = StdRng::seed_from_u64(3);
-        g.generate("hello ", 18, 0.0, &mut rng, |_| {}).unwrap()
+        g.generate("hello ", 18, Sampling::GREEDY, &mut rng, |_| {})
+            .unwrap()
     };
     assert_eq!(say(&gpt), "flux! hello flux! ");
 
@@ -87,9 +88,48 @@ fn learns_a_pattern_then_survives_saving() {
 fn clear_errors_for_bad_input() {
     let gpt = tiny("abc");
     let mut rng = StdRng::seed_from_u64(1);
-    assert!(gpt.generate("z", 1, 1.0, &mut rng, |_| {}).is_err());
-    assert!(gpt.generate("", 1, 1.0, &mut rng, |_| {}).is_err());
+    let warm = Sampling {
+        temperature: 1.0,
+        top_k: 2,
+    };
+    assert!(gpt.generate("z", 1, warm, &mut rng, |_| {}).is_err());
+    assert!(gpt.generate("", 1, warm, &mut rng, |_| {}).is_err());
     assert!(Dataset::new("too short", 8).is_err());
     let odd = Config { heads: 3, ..TINY };
     assert!(Gpt::new(odd, Vocab::from_text("abc"), &mut rng).is_err());
+}
+
+/// Writing with the cache must give the same scores as the full model.
+#[test]
+fn cache_matches_the_full_model() {
+    let gpt = tiny("abcdefgh");
+    let ids = [3, 1, 4, 1, 5, 7, 2, 6];
+    let mut tape = Tape::new();
+    let params: Vec<_> = gpt.params.iter().map(|p| tape.constant(p)).collect();
+    let out = gpt.forward(&mut tape, &params, &ids, ids.len()).unwrap();
+    let full = tape.values(out).unwrap();
+
+    let model = gpt.to_inference().unwrap();
+    let mut cache = model.cache();
+    for (i, &id) in ids.iter().enumerate() {
+        let step = model.step(&mut cache, id).unwrap();
+        for (a, b) in step.iter().zip(&full[i * 8..(i + 1) * 8]) {
+            assert!((a - b).abs() < 1e-5, "position {i}: {a} against {b}");
+        }
+    }
+    assert!(model.step(&mut cache, 0).is_err(), "the context is full");
+}
+
+#[test]
+fn writes_past_the_context() {
+    let gpt = tiny("abcdefgh");
+    let mut rng = StdRng::seed_from_u64(4);
+    let warm = Sampling {
+        temperature: 1.0,
+        top_k: 3,
+    };
+    let text = gpt
+        .generate("abcdefghabc", 30, warm, &mut rng, |_| {})
+        .unwrap();
+    assert_eq!(text.chars().count(), 30);
 }
