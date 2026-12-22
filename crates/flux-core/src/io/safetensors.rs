@@ -1,5 +1,6 @@
 //! Reads and writes the safetensors format: an 8-byte header length, a JSON
-//! header describing each tensor, then the raw numbers. Only `F32` so far.
+//! header describing each tensor, then the raw numbers. Files can hold `F32`,
+//! `F16` or `BF16`; Flux turns them all into `F32` when loading.
 
 use crate::{FluxError, Result};
 use crate::{Shape, Tensor};
@@ -46,12 +47,38 @@ pub fn save_file(
 }
 
 pub fn load_file(path: impl AsRef<Path>) -> Result<Loaded> {
-    let file = std::fs::read(&path)
-        .map_err(|e| FluxError::Io(format!("{}: {e}", path.as_ref().display())))?;
-    parse(&file)
+    load_file_where(path, |_| true)
 }
 
-fn parse(file: &[u8]) -> Result<Loaded> {
+/// Loads only the tensors whose names pass `keep`.
+pub fn load_file_where(path: impl AsRef<Path>, keep: impl Fn(&str) -> bool) -> Result<Loaded> {
+    let file = std::fs::read(&path)
+        .map_err(|e| FluxError::Io(format!("{}: {e}", path.as_ref().display())))?;
+    parse(&file, keep)
+}
+
+/// Reads the metadata without loading any tensors.
+pub fn read_metadata(path: impl AsRef<Path>) -> Result<BTreeMap<String, String>> {
+    use std::io::Read;
+    let io = |e: std::io::Error| FluxError::Io(format!("{}: {e}", path.as_ref().display()));
+    let mut file = std::fs::File::open(&path).map_err(io)?;
+    let mut len = [0u8; 8];
+    file.read_exact(&mut len).map_err(|_| bad("too short"))?;
+    let len = usize::try_from(u64::from_le_bytes(len)).map_err(bad)?;
+    if len > MAX_HEADER {
+        return Err(bad("header length is out of range"));
+    }
+    let mut head = vec![0u8; len];
+    file.read_exact(&mut head)
+        .map_err(|_| bad("header is cut short"))?;
+    let mut header: Map<String, Value> = serde_json::from_slice(&head).map_err(bad)?;
+    match header.remove("__metadata__") {
+        Some(meta) => serde_json::from_value(meta).map_err(bad),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+fn parse(file: &[u8], keep: impl Fn(&str) -> bool) -> Result<Loaded> {
     let (len, rest) = file
         .split_first_chunk::<8>()
         .ok_or_else(|| bad("too short"))?;
@@ -71,26 +98,43 @@ fn parse(file: &[u8]) -> Result<Loaded> {
             out.metadata = serde_json::from_value(info).map_err(bad)?;
             continue;
         }
-        if info["dtype"] != "F32" {
-            return Err(FluxError::DType(format!(
-                "{name} is {}, only F32 can be loaded",
-                info["dtype"]
-            )));
+        if !keep(&name) {
+            continue;
         }
+        let size = match info["dtype"].as_str() {
+            Some("F32") => 4usize,
+            Some("F16" | "BF16") => 2,
+            _ => {
+                return Err(FluxError::DType(format!(
+                    "{name} is {}, only F32, F16 and BF16 can be loaded",
+                    info["dtype"]
+                )))
+            }
+        };
         let dims: Vec<usize> = serde_json::from_value(info["shape"].clone()).map_err(bad)?;
         let [start, end]: [usize; 2] =
             serde_json::from_value(info["data_offsets"].clone()).map_err(bad)?;
         let bytes = data
             .get(start..end)
             .ok_or_else(|| bad(format!("{name} points outside the file")))?;
-        let expected = dims.iter().try_fold(4usize, |n, d| n.checked_mul(*d));
+        let expected = dims.iter().try_fold(size, |n, d| n.checked_mul(*d));
         if expected != Some(bytes.len()) {
             return Err(bad(format!("{name} has the wrong size")));
         }
-        let values = bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
+        let values = match info["dtype"].as_str() {
+            Some("F32") => bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect(),
+            Some("F16") => bytes
+                .chunks_exact(2)
+                .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
+                .collect(),
+            _ => bytes
+                .chunks_exact(2)
+                .map(|b| half::bf16::from_le_bytes([b[0], b[1]]).to_f32())
+                .collect(),
+        };
         out.tensors.insert(name, (Shape::new(dims), values));
     }
     Ok(out)
