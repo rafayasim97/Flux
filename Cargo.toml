@@ -5,6 +5,7 @@ members = [
   "crates/flux-cli",
   "examples",
 ]
+exclude = ["flux_vs_cpp/flux_proto"]
 
 [workspace.package]
 edition = "2021"
